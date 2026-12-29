@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* The walking benchmark reader recognises roll, pitch and yaw from the base
+  quaternion. The new `quat_euler` observation records whether the policy reads
+  the harness's four components as `wxyz` or `xyzw` in `params.order`. The reader
+  also keeps enough precision for the 1.5 Hz clock in the mturan33 port.
+
 * Windows is supported and tested: CI runs the suite on windows-latest
   ([#19](https://github.com/dundysm/gaitkeeper/pull/19), by @SakarPaisen). Reading a
   benchmark adapter works there now: the compiled library links the C++ runtime into

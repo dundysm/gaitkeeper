@@ -490,30 +490,7 @@ def _probe(a: Adapter) -> ProbeResult:
             continue
         consts[i] = _round(v, 6)
         put(i, ("constant", 0, 1.0))
-    if consts:
-        a.reset()
-        x = _inputs()
-        for _ in range(H + 2):  # every history slot filled, whatever the port does at start
-            _, seen_q = a.step(
-                x["q"],
-                x["dq"],
-                x["gyro"],
-                x["lin_vel"],
-                x["gravity"],
-                x["cmd"],
-                arm_pose=STANCE,
-                quat=(0.0, 0.0, 0.0, 1.0),
-            )
-        moved = [i for i in consts if abs(seen_q[0][i] - consts[i]) > 1e-4]
-        if moved:
-            raise ProbeError(
-                f"{a.name}: obs {moved} follow base_quat directly (not gravity or gyro); "
-                "gaitkeeper builds no such term"
-                + (
-                    f"; at the upright quaternion (wxyz, as the harness passes it) they read "
-                    f"{[consts[i] for i in moved]}"
-                )
-            )
+    quat_orders = _quat_orders(a, consts, H) if consts else {}
     if consts and H > 1:
         # A constant slot repeats in every frame of a time-major history: keep the newest
         # frame's copy as the term; the older copies must hold the same value.
@@ -533,6 +510,15 @@ def _probe(a: Adapter) -> ProbeResult:
         for i in set(consts) - set(newest_consts):
             desc.pop(i, None)
         consts = newest_consts
+    for start, order in quat_orders.items():
+        if start not in consts:  # an older copy
+            continue
+        for k in range(3):
+            del consts[start + k]
+            desc[start + k] = ("quat_euler", k, 1.0)
+        findings.append(
+            f"obs [{start}:{start + 3}] are roll, pitch and yaw reading base_quat as {order}"
+        )
     if consts:
         findings.append(
             f"{len(consts)} observation element(s) are constants the port feeds: "
@@ -555,7 +541,7 @@ def _probe(a: Adapter) -> ProbeResult:
     full_dim |= {"joint_vel_diff": n, "gait_phase_speed": 2}
     full_dim |= {"gait_phase_legs": 4} | {tid: d for tid, d in SCALARS.values()}
     full_dim |= {"gait_phase_gated": 2, "command_gate": 1, "gravity_euler": 2}
-    full_dim |= {"joint_target_rel": n}
+    full_dim |= {"joint_target_rel": n, "quat_euler": 3}
     full_dim |= {"gait_phase_feet": len((clock or {}).get("offsets", []))}
     order = sorted(desc)
     terms: list[dict[str, Any]] = []
@@ -585,6 +571,8 @@ def _probe(a: Adapter) -> ProbeResult:
             t.pop("elements")
             continue
         t.pop("values")
+        if t["id"] == "quat_euler":
+            t["order"] = quat_orders[t["start"]]
         full = full_dim[t["id"]]
         if (
             t["id"] in ("joint_pos_rel", "joint_vel_rel", "joint_vel_diff", "joint_target_rel")
@@ -944,6 +932,50 @@ def _shaping(
         "follower with " + ", ".join(f"{k} {v:g}" for k, v in params.items())
     )
     return {"kind": "waypoint_follow", "params": params}
+
+
+def _quat_orders(a: Adapter, consts: dict[int, float], history: int) -> dict[int, str]:
+    """Match complete roll/pitch/yaw triples among slots that looked constant upright."""
+    from ..terms import quat_angles
+
+    # A half turn about z alone leaves two angles unchanged in either reading.
+    quats = np.array([[1, 0, 0, 0], [0, 0, 0, 1], [5, 2, -1, 3], [6, -3, 2, -1]], float)
+    quats /= np.linalg.norm(quats, axis=1, keepdims=True)
+    seen = []
+    x = _inputs()
+    for q in quats:
+        a.reset()
+        for _ in range(history + 2):
+            _, obs = a.step(
+                x["q"],
+                x["dq"],
+                x["gyro"],
+                x["lin_vel"],
+                x["gravity"],
+                x["cmd"],
+                arm_pose=STANCE,
+                quat=q,
+            )
+        seen.append(obs[0][: a.obs_dim])
+    values = np.array(seen)
+    moved = {i for i, v in consts.items() if not np.allclose(values[:, i], v, atol=1e-4, rtol=0)}
+    orders = {}
+    frame = a.obs_dim // history
+    for i in sorted(moved):
+        if i not in moved:
+            continue
+        if i + 1 in moved and i + 2 in moved and i % frame + 3 <= frame:
+            for order in ("wxyz", "xyzw"):
+                if np.allclose(values[:, i : i + 3], quat_angles(quats, order), atol=1e-5, rtol=0):
+                    orders[i] = order
+                    moved.difference_update(range(i, i + 3))
+                    break
+        if i in moved:
+            raise ProbeError(
+                f"{a.name}: obs {sorted(moved)} follow base_quat directly, "
+                "but do not match roll, pitch and yaw in a known order"
+            )
+    return orders
 
 
 def _gravity_angles(
@@ -1450,20 +1482,26 @@ def _newest_copies(obs: np.ndarray, idx: list[int], H: int) -> list[int]:
     return [i for i in idx if i not in older]
 
 
-def _fit_rate(x: np.ndarray, t: np.ndarray) -> tuple[float, float, np.ndarray]:
+def _fit_rate(x: np.ndarray, t: np.ndarray, width: float = 0.2) -> tuple[float, float, np.ndarray]:
     """Least-squares fit of sin(w t + phi) to each column of x: (residual, w, coef)."""
     ref = int(np.argmax(x.var(axis=0)))
     spec = np.abs(np.fft.rfft(x[:, ref] - x[:, ref].mean()))
     k = int(np.argmax(spec[1:]) + 1)
     w0 = 2 * math.pi * k / len(t)
+    # Refine within one grid step. A small rate error accumulates across the trace.
+    radius = w0 * width
     best = None
-    for w in np.linspace(w0 * 0.8, w0 * 1.2, 4001):
-        B = np.stack([np.sin(w * t), np.cos(w * t)], axis=1)
-        coef, *_ = np.linalg.lstsq(B, x, rcond=None)
-        err = float(np.sum((B @ coef - x) ** 2))
-        if best is None or err < best[0]:
-            best = (err, float(w), coef)
-    return best  # type: ignore[return-value]
+    for count in (4001, 101, 101):
+        for w in np.linspace(w0 - radius, w0 + radius, count):
+            B = np.stack([np.sin(w * t), np.cos(w * t)], axis=1)
+            coef, *_ = np.linalg.lstsq(B, x, rcond=None)
+            err = float(np.sum((B @ coef - x) ** 2))
+            if best is None or err < best[0]:
+                best = (err, float(w), coef)
+        assert best is not None
+        w0 = best[1]
+        radius *= 2 / (count - 1)
+    return best
 
 
 def _speed_clock(
@@ -1783,19 +1821,7 @@ def _clock(
     steps = 240
     o, _ = _run(a, steps)
     x = o[:, idx]
-    ref = int(np.argmax(x.var(axis=0)))
-    spec = np.abs(np.fft.rfft(x[:, ref] - x[:, ref].mean()))
-    k = int(np.argmax(spec[1:]) + 1)
-    w0 = 2 * math.pi * k / steps
-    best = None
-    t = np.arange(steps)
-    for w in np.linspace(w0 * 0.9, w0 * 1.1, 4001):
-        B = np.stack([np.sin(w * t), np.cos(w * t)], axis=1)
-        coef, res, *_ = np.linalg.lstsq(B, x, rcond=None)
-        err = float(np.sum((B @ coef - x) ** 2))
-        if best is None or err < best[0]:
-            best = (err, w, coef)
-    err, w, coef = best  # type: ignore[misc]
+    err, w, coef = _fit_rate(x, np.arange(steps), width=0.1)
     if err > 1e-6 * steps * len(idx):
         fc = _feet_clock(a, idx, findings)
         if fc is not None:
@@ -1803,7 +1829,8 @@ def _clock(
         raise ProbeError(f"{a.name}: clock elements {idx} are not sinusoids of one rate")
     amp = np.hypot(coef[0], coef[1])
     phi = np.arctan2(coef[1], coef[0])  # x = A sin(w t + phi)
-    period = _round(2 * math.pi * POLICY_DT / w, 4)
+    # A 1.5 Hz clock needs a repeating fraction of a second (mturan33).
+    period = _round(2 * math.pi * POLICY_DT / w, 7)
     w = 2 * math.pi * POLICY_DT / period
     n_per = max(int(round(period / POLICY_DT)), 1)
 
@@ -1954,6 +1981,8 @@ def contracts(r: ProbeResult, mjcf: str | Path, source: str | Path) -> dict[str,
                     term["params"]["clock_offset_steps"] = ck["clock_offset_steps"]
                 if ck.get("stand"):
                     term["params"]["stand"] = ck["stand"]
+            elif t["id"] == "quat_euler":
+                term["params"] = {"order": t["order"]}
             elif t["id"] == "constant":
                 term["params"] = {"value": t["value"]}
             if t.get("extra"):

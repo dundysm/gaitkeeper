@@ -85,6 +85,53 @@ def test_probe_reads_the_toy_adapter():
 
 
 @needs_cxx
+@pytest.mark.parametrize("order", ["wxyz", "xyzw", "unknown"])
+def test_probe_distinguishes_quaternion_orders(order):
+    from gaitkeeper.readers.twb_probe import ProbeError, probe
+
+    class WithAngles(twb_adapter.Adapter):
+        def reset(self):
+            super().reset()
+            self.tick = 0
+
+        def step(self, *args, quat=(1, 0, 0, 0), **kw):
+            target, seen = super().step(*args, quat=quat, **kw)
+            # mturan33 also has a 1.5 Hz phase. Rounding its period to 0.6667 s
+            # makes the observation fail verification even with the right angles.
+            phase = 2 * np.pi * 1.5 * 0.02 * self.tick
+            seen[0][10:12] = [np.sin(phase), np.cos(phase)]
+            self.tick += 1
+            if order == "unknown":
+                # An x component stays zero in both the upright and the half-turn yaw poses.
+                seen[0] = np.append(seen[0], [quat[1], 0, 0])
+                return target, seen
+            if order == "xyzw":
+                x, y, z, w = quat
+            else:
+                w, x, y, z = quat
+            angles = [
+                np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)),
+                np.arcsin(np.clip(2 * (w * y - x * z), -1, 1)),
+                np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)),
+            ]
+            seen[0] = np.append(seen[0], angles)
+            return target, seen
+
+    adapter = WithAngles(TOY)
+    adapter.obs_dim += 3
+    if order == "unknown":
+        with pytest.raises(ProbeError, match="base_quat"):
+            probe(adapter)
+        return
+    result = probe(adapter)
+    assert result.clock["period"] == pytest.approx(2 / 3, abs=1e-7)
+    term = result.terms[-1]
+    assert term["id"] == "quat_euler" and term["order"] == order
+    assert term["dim"] == 3 and term["start"] == 57
+    assert any(t["id"] == "constant" and t["value"] == [0.75] for t in result.terms)
+
+
+@needs_cxx
 def test_toy_contracts_rebuild_the_adapter_observation(tmp_path):
     from assets import UMJ_G1, need
 

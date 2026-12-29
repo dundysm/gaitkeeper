@@ -259,6 +259,28 @@ def gravity_euler(s: RawState, p: dict[str, Any], ctx: TermContext) -> np.ndarra
     )
 
 
+def quat_angles(q: np.ndarray, order: str) -> np.ndarray:
+    """Roll, pitch and yaw in radians, with R = Rz(yaw) Ry(pitch) Rx(roll).
+
+    The harness supplies wxyz. The order says how the policy *reads those same four
+    numbers*. An xyzw policy takes the last number as w, even in the upright pose.
+    """
+    if order == "xyzw":
+        q = q[..., [3, 0, 1, 2]]
+    elif order != "wxyz":
+        raise ValueError(f"unknown quaternion order {order!r}")
+    r = quat_to_mat(q)
+    roll = np.arctan2(r[..., 2, 1], r[..., 2, 2])
+    pitch = np.arcsin(np.clip(-r[..., 2, 0], -1.0, 1.0))
+    yaw = np.arctan2(r[..., 1, 0], r[..., 0, 0])
+    return np.stack([roll, pitch, yaw], axis=-1)
+
+
+def quat_euler(s: RawState, p: dict[str, Any], ctx: TermContext) -> np.ndarray:
+    """Euler angles from the raw base quaternion in the order read by the policy."""
+    return quat_angles(s.root_quat, p["order"])
+
+
 def term_joints(p: dict[str, Any], ctx: TermContext) -> list[str]:
     """The joints a joint term observes: ``params.joints`` when the term names them (a port
     that also observes joints no action drives, the waist the harness holds, say), else the
@@ -525,6 +547,7 @@ TERMS: dict[str, TermFn] = {
     "base_lin_vel": base_lin_vel,
     "projected_gravity": projected_gravity,
     "gravity_euler": gravity_euler,
+    "quat_euler": quat_euler,
     "velocity_commands": velocity_commands,
     "gait_phase": gait_phase,
     "gait_phase_legs": gait_phase_legs,

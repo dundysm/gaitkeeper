@@ -11,6 +11,7 @@ from gaitkeeper.terms import (
     projected_gravity,
     stack_history,
     term_slices,
+    term_values,
 )
 
 
@@ -30,6 +31,24 @@ def _state(quat, w=None, cmd=None, ep=None, n_j=2):
 
 
 CTX = TermContext(["j0", "j1"], np.zeros(2), 0.02)
+
+
+@pytest.mark.parametrize("order", ["wxyz", "xyzw"])
+def test_quat_euler_reads_the_order_the_policy_uses(order):
+    h = np.sqrt(0.5)
+    # Identity, +90 degrees about x, -60 about y and +90 about z.
+    q = np.array([[1, 0, 0, 0], [h, h, 0, 0], [np.sqrt(0.75), 0, -0.5, 0], [h, 0, 0, h]])
+    raw = q if order == "wxyz" else q[:, [1, 2, 3, 0]]
+    terms = [{"id": "quat_euler", "dim": 3, "params": {"order": order}}]
+    angles = term_values(_state(raw), terms, CTX)["quat_euler"]
+    expected = np.deg2rad([[0, 0, 0], [90, 0, 0], [0, -60, 0], [0, 0, 90]])
+    np.testing.assert_allclose(angles, expected, atol=1e-12)
+
+
+def test_quat_euler_does_not_guess_an_unknown_order():
+    terms = [{"id": "quat_euler", "dim": 3, "params": {"order": "xzyw"}}]
+    with pytest.raises(ValueError, match="order"):
+        term_values(_state([[1, 0, 0, 0]]), terms, CTX)
 
 
 def test_projected_gravity_upright_and_rolled():
